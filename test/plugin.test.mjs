@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, isRestored } from "../lib/index.js";
+import { apply, idleGapMs, isRestored } from "../lib/index.js";
 
 /** A cordis-shaped context that records what the plugin does. */
 function fakeContext({ totalTokens = 0, compactIfNeeded } = {}) {
@@ -36,10 +36,11 @@ const restoredAgent = (id = "s1") => ({ session: { id, firstLiveSeq: 12, firstLi
 const freshAgent = (id = "s2") => ({ session: { id, firstLiveSeq: 0, firstLifecycleSeq: 0 } });
 
 /** Drive one `agent/pre-step` through the registered handler. */
-async function step(ctx, agent, signal = new AbortController().signal) {
+async function step(ctx, agent, signal = new AbortController().signal, turn) {
 	const handler = ctx.handlers.get("agent/pre-step");
 	let continued = false;
-	const decision = await handler({ agent, signal }, async () => {
+	const payload = turn === undefined ? { agent, signal } : { agent, signal, turn };
+	const decision = await handler(payload, async () => {
 		continued = true;
 		return { kind: "enter", messages: [] };
 	});
@@ -210,4 +211,77 @@ test("a disposed session forgets its phase", async () => {
 	ctx.handlers.get("session/disposed")(agent.session);
 	await step(ctx, agent);
 	assert.equal(calls, 2, "a re-created session is checked again");
+});
+
+/** A fresh session whose log records one finished turn followed by the current turn. */
+const idleAgent = (id, lastTurnEndTime, turnStartTime) => ({
+	session: {
+		id,
+		firstLiveSeq: 0,
+		firstLifecycleSeq: 0,
+		snapshotEvents: () => [
+			{ type: "request/header", seq: 1, time: lastTurnEndTime - 1000 },
+			{ type: "turn/end", seq: 2, time: lastTurnEndTime },
+			{ type: "turn/start", seq: 3, time: turnStartTime }
+		]
+	}
+});
+
+test("idleGapMs measures from the previous turn end to the current turn start", () => {
+	assert.equal(idleGapMs(idleAgent("g1", 10_000, 15_000).session), 5_000);
+	assert.equal(idleGapMs({ snapshotEvents: () => [] }), null);
+	assert.equal(idleGapMs({ snapshotEvents: () => [{ type: "turn/start", seq: 1, time: 1 }] }), null);
+});
+
+test("a fresh session idle for over an hour compacts before the next turn starts", async () => {
+	let calls = 0;
+	const ctx = fakeContext({
+		totalTokens: 20_000,
+		compactIfNeeded: async () => {
+			calls += 1;
+			return { shadowedSeqs: [1], shadowedTokenCount: 1 };
+		}
+	});
+	apply(ctx, {});
+	const agent = idleAgent("idle1", 1_000_000, 1_000_000 + 3_600_001);
+	const { continued } = await step(ctx, agent, undefined, 2);
+	assert.equal(calls, 1);
+	assert.equal(continued, true, "the turn continues after compaction");
+	assert.equal(ctx.compactions[0].trigger, "context-overflow");
+	assert.match(ctx.infos.join("\n"), /idle for 60 minutes, compacted/);
+});
+
+test("a session idle for exactly an hour does not compact", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 20_000, compactIfNeeded: async () => { calls += 1; return null; } });
+	apply(ctx, {});
+	await step(ctx, idleAgent("idle2", 5_000_000, 5_000_000 + 3_600_000), undefined, 2);
+	assert.equal(calls, 0);
+});
+
+test("the idle check runs once per turn, not once per step", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 20_000, compactIfNeeded: async () => { calls += 1; return { shadowedSeqs: [1], shadowedTokenCount: 1 }; } });
+	apply(ctx, {});
+	const agent = idleAgent("idle3", 1_000_000, 1_000_000 + 7_200_000);
+	await step(ctx, agent, undefined, 3);
+	await step(ctx, agent, undefined, 3);
+	assert.equal(calls, 1);
+});
+
+test("setting idleCompactAfterMs to zero disables the idle check", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 20_000, compactIfNeeded: async () => { calls += 1; return null; } });
+	apply(ctx, { idleCompactAfterMs: 0 });
+	await step(ctx, idleAgent("idle4", 1_000_000, 9_000_000), undefined, 2);
+	assert.equal(calls, 0);
+});
+
+test("idle compaction with no compactable history logs and keeps the turn going", async () => {
+	const ctx = fakeContext({ totalTokens: 20_000, compactIfNeeded: async () => null });
+	apply(ctx, {});
+	const agent = idleAgent("idle5", 1_000_000, 1_000_000 + 3_600_001);
+	const { continued } = await step(ctx, agent, undefined, 2);
+	assert.equal(continued, true);
+	assert.match(ctx.infos.join("\n"), /idle for 60 minutes, but there was no compactable history/);
 });

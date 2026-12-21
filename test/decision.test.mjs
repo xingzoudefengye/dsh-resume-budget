@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_RESUME_INPUT_TOKENS, SKIP_REASONS, normaliseThreshold, shouldCompactOnResume } from "../lib/decision.js";
+import {
+	DEFAULT_IDLE_COMPACT_AFTER_MS,
+	DEFAULT_RESUME_INPUT_TOKENS,
+	IDLE_SKIP_REASONS,
+	SKIP_REASONS,
+	normaliseIdleAfterMs,
+	normaliseThreshold,
+	shouldCompactAfterIdle,
+	shouldCompactOnResume
+} from "../lib/decision.js";
 
 /** A pending check at a given projected size. */
 const pending = (estimatedInputTokens) => ({ pending: true, estimatedInputTokens });
@@ -55,4 +64,31 @@ test("missing or nonsense projections are treated as zero rather than as a trigg
 test("the check is one-shot: once the caller clears pending it stops firing", () => {
 	assert.equal(shouldCompactOnResume(pending(150_000)).compact, true);
 	assert.equal(shouldCompactOnResume({ ...pending(150_000), pending: false }).compact, false);
+});
+
+test("idle gap over the default hour compacts", () => {
+	const verdict = shouldCompactAfterIdle({ elapsedMs: DEFAULT_IDLE_COMPACT_AFTER_MS + 1 });
+	assert.equal(verdict.compact, true);
+	assert.equal(verdict.reason, "idle");
+});
+
+test("idle gap at or under the hour does not compact", () => {
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 3_600_000 }).compact, false);
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 3_600_000 }).reason, IDLE_SKIP_REASONS.recent);
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 0 }).compact, false);
+});
+
+test("idle gap of zero disables the check and missing activity never triggers", () => {
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 9_000_000 }, { idleAfterMs: 0 }).reason, IDLE_SKIP_REASONS.disabled);
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: null }).reason, IDLE_SKIP_REASONS.noActivity);
+	assert.equal(shouldCompactAfterIdle({}).compact, false);
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: -1 }).compact, false);
+});
+
+test("idle gap supports a custom duration and normalises bad values to the default", () => {
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 600_001 }, { idleAfterMs: 600_000 }).compact, true);
+	assert.equal(shouldCompactAfterIdle({ elapsedMs: 599_999 }, { idleAfterMs: 600_000 }).compact, false);
+	assert.equal(normaliseIdleAfterMs(undefined), DEFAULT_IDLE_COMPACT_AFTER_MS);
+	assert.equal(normaliseIdleAfterMs(-5), DEFAULT_IDLE_COMPACT_AFTER_MS);
+	assert.equal(normaliseIdleAfterMs(0), 0);
 });

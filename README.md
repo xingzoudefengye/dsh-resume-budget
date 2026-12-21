@@ -1,8 +1,8 @@
 # dsh-resume-budget
 
-恢复一个长会话时，在第一个请求发出**之前**检查预计输入；超过阈值就先压缩一次，再发请求。
+恢复一个长会话时，在第一个请求发出**之前**检查预计输入；超过阈值就先压缩一次，再发请求。另外，会话闲置超过 1 小时后再次发消息，也会在下一个回合发出请求前自动压缩一次（等价 `/compact`）。
 
-> English: A DeepSeek Harness (DSH) plugin that puts a configurable input ceiling on the first request of a restored session. When the projected prompt is at or above `thresholdTokens` (default `100000`), it compacts the history through the harness's official overflow path before that request is assembled. The check runs once per session per process, is skipped for sessions created in this process, and never fails a turn. It adds no storage, no background work, and no model calls of its own. MIT licensed, Node.js >= 22.
+> English: A DeepSeek Harness (DSH) plugin that puts a configurable input ceiling on the first request of a restored session, and compacts once when a session resumes after an idle gap longer than one hour (`idleCompactAfterMs`, default `3600000`). When the projected prompt is at or above `thresholdTokens` (default `100000`), it compacts the history through the harness's official overflow path before that request is assembled. The resume check runs once per session per process, is skipped for sessions created in this process, and never fails a turn. It adds no storage, no background work, and no model calls of its own. MIT licensed, Node.js >= 22.
 
 ## 兼容性
 
@@ -135,13 +135,14 @@ macOS / Linux 也可以用原来的 `bash scripts/check.sh web 150000`，两者�
 
 ## 配置
 
-只有一个配置键，定义在 `lib/index.js` 的 `Config`（schemastery）：
+两个配置键，定义在 `lib/index.js` 的 `Config`（schemastery）：
 
 | 键 | 类型 | 默认 | 作用 |
 |---|---|---|---|
 | `thresholdTokens` | number，整数，最小 0 | `100000`（`DEFAULT_RESUME_INPUT_TOKENS`） | 恢复会话第一个请求的**预计输入**达到这个数就先压缩。`0` 表示整个策略关闭。 |
+| `idleCompactAfterMs` | number，整数，最小 0 | `3600000`（`DEFAULT_IDLE_COMPACT_AFTER_MS`，即 1 小时） | 上一个回合结束到本回合开始的间隔**超过**这个毫秒数时，先在本次发消息前自动压缩一次。`0` 关闭空闲触发；与 `thresholdTokens` 无关，任何会话都适用。 |
 
-几处边界行为：`0` 关闭检查；预计输入小于阈值不压缩，**等于阈值会触发**（`>=`）。`lib/decision.js` 的 `normaliseThreshold()` 对 `undefined`、`null`、负数、`NaN`、`Infinity` 一律回退到默认 100000 而不是 0；但走 YAML 配置时，`Config` 的 `min(0)` 和 `step(1)` 会让负数、小数在校验阶段就被拒绝。
+几处边界行为：`thresholdTokens` 设 `0` 关闭恢复预算检查；预计输入小于阈值不压缩，**等于阈值会触发**（`>=`）。`lib/decision.js` 的 `normaliseThreshold()` 对 `undefined`、`null`、负数、`NaN`、`Infinity` 一律回退到默认 100000 而不是 0；但走 YAML 配置时，`Config` 的 `min(0)` 和 `step(1)` 会让负数、小数在校验阶段就被拒绝。`idleCompactAfterMs` 要**严格大于**才触发（正好 1 小时不触发）；`0` 关闭空闲检查；没有已完成的上一个回合（新会话、首回合）不会触发。空闲触发按回合去重，压缩后同一回合的后续 step 不会重复检查。
 
 改阈值要改 profile 的用户层 patch，不是改这个仓库里的 `cordis.patch.yml`（那是 bundle 的默认值，重装会被覆盖）。在你的 profile patch 里加一段按 `id` 覆盖的配置：
 
@@ -195,9 +196,13 @@ dsh plugin --profile web remove dsh-resume-budget
 | 压缩失败或抛错 | **只记 warning，绝不打断回合**；检查保持 pending，下一个 step 重试 |
 | 压缩被取消 | 保持 pending（取消不等于同意） |
 | 阈值设 0 | 整个策略关闭 |
+| 会话闲置超过 1 小时后再次发消息 | 在 `agent/pre-step` 走同一个 `context-overflow` 入口压缩一次（与 `/compact` 选择相同的历史范围），然后继续本次请求 |
+| 会话闲置未超过 1 小时 | 不触发空闲压缩 |
+| 空闲触发的压缩没有可压缩历史 | 只记 info，本次请求正常继续 |
 
 - 默认阈值 **100000** token（`thresholdTokens`）。
 - 每个会话、每个进程生命周期只判一次。
+- 空闲触发默认 **1 小时**（`idleCompactAfterMs`），每个回合最多判一次；停在这个页面上不动超过 1 小时，回来发下一条消息也会触发。
 - 子代理的新会话天然不触发。
 - 不新增存储、不新增后台任务、**自己不发起任何模型调用**（压缩那一次调用由压缩后端发起，和压力压缩、`/compact` 完全一样）。
 
