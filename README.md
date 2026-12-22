@@ -1,8 +1,8 @@
 # dsh-resume-budget
 
-恢复一个长会话时，在第一个请求发出**之前**检查预计输入；超过阈值就先压缩一次，再发请求。另外，会话闲置超过 1 小时后再次发消息，也会在下一个回合发出请求前自动压缩一次（等价 `/compact`）。
+恢复一个长会话时，在第一个请求发出**之前**检查预计输入；超过阈值就先压缩一次，再发请求。另外，会话闲置超过 1 小时后再次发消息，或下一步切换了 provider/model（无条件，不看阈值），也会在发出请求前自动压缩一次（等价 `/compact`）。
 
-> English: A DeepSeek Harness (DSH) plugin that puts a configurable input ceiling on the first request of a restored session, and compacts once when a session resumes after an idle gap longer than one hour (`idleCompactAfterMs`, default `3600000`). When the projected prompt is at or above `thresholdTokens` (default `100000`), it compacts the history through the harness's official overflow path before that request is assembled. The resume check runs once per session per process, is skipped for sessions created in this process, and never fails a turn. It adds no storage, no background work, and no model calls of its own. MIT licensed, Node.js >= 22.
+> English: A DeepSeek Harness (DSH) plugin with three compaction triggers: an input ceiling on the first request of a restored session (`thresholdTokens`, default `100000`), an idle gap longer than one hour (`idleCompactAfterMs`, default `3600000`), and an unconditional compaction whenever the next step selects a different provider or model. All run before the request is assembled through the harness's official overflow path. A failure never breaks a turn. It adds no storage, no background work, and no model calls of its own. MIT licensed, Node.js >= 22.
 
 ## 兼容性
 
@@ -135,14 +135,15 @@ macOS / Linux 也可以用原来的 `bash scripts/check.sh web 150000`，两者�
 
 ## 配置
 
-两个配置键，定义在 `lib/index.js` 的 `Config`（schemastery）：
+三个配置键，定义在 `lib/index.js` 的 `Config`（schemastery）：
 
 | 键 | 类型 | 默认 | 作用 |
 |---|---|---|---|
 | `thresholdTokens` | number，整数，最小 0 | `100000`（`DEFAULT_RESUME_INPUT_TOKENS`） | 恢复会话第一个请求的**预计输入**达到这个数就先压缩。`0` 表示整个策略关闭。 |
 | `idleCompactAfterMs` | number，整数，最小 0 | `3600000`（`DEFAULT_IDLE_COMPACT_AFTER_MS`，即 1 小时） | 上一个回合结束到本回合开始的间隔**超过**这个毫秒数时，先在本次发消息前自动压缩一次。`0` 关闭空闲触发；与 `thresholdTokens` 无关，任何会话都适用。 |
+| `compactOnModelSwitch` | boolean | `true` | 下一步选中的 provider/model 与上次请求不同时，**无条件**在请求前压缩一次（不看 `thresholdTokens`，也不看是否闲置）。`false` 关闭；只改 `reasoningEffort` 不算切换。 |
 
-几处边界行为：`thresholdTokens` 设 `0` 关闭恢复预算检查；预计输入小于阈值不压缩，**等于阈值会触发**（`>=`）。`lib/decision.js` 的 `normaliseThreshold()` 对 `undefined`、`null`、负数、`NaN`、`Infinity` 一律回退到默认 100000 而不是 0；但走 YAML 配置时，`Config` 的 `min(0)` 和 `step(1)` 会让负数、小数在校验阶段就被拒绝。`idleCompactAfterMs` 要**严格大于**才触发（正好 1 小时不触发）；`0` 关闭空闲检查；没有已完成的上一个回合（新会话、首回合）不会触发。空闲触发按回合去重，压缩后同一回合的后续 step 不会重复检查。
+几处边界行为：`thresholdTokens` 设 `0` 关闭恢复预算检查；预计输入小于阈值不压缩，**等于阈值会触发**（`>=`）。`lib/decision.js` 的 `normaliseThreshold()` 对 `undefined`、`null`、负数、`NaN`、`Infinity` 一律回退到默认 100000 而不是 0；但走 YAML 配置时，`Config` 的 `min(0)` 和 `step(1)` 会让负数、小数在校验阶段就被拒绝。`idleCompactAfterMs` 要**严格大于**才触发（正好 1 小时不触发）；`0` 关闭空闲检查；没有已完成的上一个回合（新会话、首回合）不会触发。空闲触发按回合去重，压缩后同一回合的后续 step 不会重复检查。模型切换由 `isModelSwitch()` 对比 `modelSelection` 与上次请求头；若本 step 之前已经记录了晚于最近 `request/header` 的 `compaction/summary`（例如宿主内置的按阈值切换压缩刚压过），`compactedSinceLastRequest()` 会跳过，避免同一轮重复压第二次；压缩失败或取消则在下一步重试。
 
 改阈值要改 profile 的用户层 patch，不是改这个仓库里的 `cordis.patch.yml`（那是 bundle 的默认值，重装会被覆盖）。在你的 profile patch 里加一段按 `id` 覆盖的配置：
 
@@ -199,10 +200,15 @@ dsh plugin --profile web remove dsh-resume-budget
 | 会话闲置超过 1 小时后再次发消息 | 在 `agent/pre-step` 走同一个 `context-overflow` 入口压缩一次（与 `/compact` 选择相同的历史范围），然后继续本次请求 |
 | 会话闲置未超过 1 小时 | 不触发空闲压缩 |
 | 空闲触发的压缩没有可压缩历史 | 只记 info，本次请求正常继续 |
+| 下一步切换了 provider/model | **无条件**走同一个 `context-overflow` 入口压缩一次，不看阈值或空闲时间；只改 `reasoningEffort` 不触发 |
+| 切换前宿主内置压缩已按目标模型阈值压过 | 不重复压（已有晚于最近 `request/header` 的 `compaction/summary`） |
+| 切换触发的压缩没有可压缩历史 | 只记 info，本次请求正常继续 |
+| `compactOnModelSwitch: false` | 关闭切换触发；恢复预算与空闲触发不受影响 |
 
 - 默认阈值 **100000** token（`thresholdTokens`）。
 - 每个会话、每个进程生命周期只判一次。
 - 空闲触发默认 **1 小时**（`idleCompactAfterMs`），每个回合最多判一次；停在这个页面上不动超过 1 小时，回来发下一条消息也会触发。
+- 切模型触发默认开启（`compactOnModelSwitch: true`）：下次请求的 provider/model 与上次不同就先压缩一次，不看上下文大小；同一轮不会重复压。
 - 子代理的新会话天然不触发。
 - 不新增存储、不新增后台任务、**自己不发起任何模型调用**（压缩那一次调用由压缩后端发起，和压力压缩、`/compact` 完全一样）。
 
@@ -217,6 +223,10 @@ harness 自带的 `compaction-basic` 有压力压缩：一轮里预计输入超�
 ### 为什么「有没有可压缩历史」不参与判断
 
 预计输入里混着系统前缀、工具 schema 和历史，插件分不清哪部分能压。唯一有资格回答的是压缩后端本身 —— 它在没有可压缩区间时返回 `null`。在这里猜，要么错过真正的机会，要么为了凑数字去删掉当前请求。
+
+### 切模型为什么无条件压
+
+宿主自带的模型切换压缩只在历史超过**目标模型**阈值时才动手，而切到窗口更大的模型通常不会触发。本插件在 `agent/pre-step` 直接对比本步的 `modelSelection` 与上次请求头 `requestHeader().config` 的 provider/model，不同就无条件调 `compactIfNeeded(agent, "context-overflow", signal)`，与 token 数无关。若同一轮宿主内置压缩已经压过（日志里有晚于最近 `request/header` 的 `compaction/summary`），本插件跳过，避免重复压缩。
 
 ### 度量与压缩都用官方的口子
 
@@ -239,7 +249,7 @@ harness 自带的 `compaction-basic` 有压力压缩：一轮里预计输入超�
 
 ```bash
 node scripts/dev-link.mjs        # macOS/Linux 也可以 bash scripts/dev-link.sh
-npm test                         # node --test，22 个用例
+npm test                         # node --test，38 个用例
 npm run check -- web 100000      # 等价于 node scripts/check.mjs web 100000
 ```
 

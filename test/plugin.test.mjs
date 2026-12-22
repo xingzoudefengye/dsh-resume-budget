@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, idleGapMs, isRestored } from "../lib/index.js";
+import { apply, compactedSinceLastRequest, idleGapMs, isModelSwitch, isRestored } from "../lib/index.js";
 
 /** A cordis-shaped context that records what the plugin does. */
 function fakeContext({ totalTokens = 0, compactIfNeeded } = {}) {
@@ -36,10 +36,10 @@ const restoredAgent = (id = "s1") => ({ session: { id, firstLiveSeq: 12, firstLi
 const freshAgent = (id = "s2") => ({ session: { id, firstLiveSeq: 0, firstLifecycleSeq: 0 } });
 
 /** Drive one `agent/pre-step` through the registered handler. */
-async function step(ctx, agent, signal = new AbortController().signal, turn) {
+async function step(ctx, agent, signal = new AbortController().signal, turn, modelSelection = { provider: "p", model: "m" }) {
 	const handler = ctx.handlers.get("agent/pre-step");
 	let continued = false;
-	const payload = turn === undefined ? { agent, signal } : { agent, signal, turn };
+	const payload = turn === undefined ? { agent, signal, modelSelection } : { agent, signal, turn, modelSelection };
 	const decision = await handler(payload, async () => {
 		continued = true;
 		return { kind: "enter", messages: [] };
@@ -284,4 +284,85 @@ test("idle compaction with no compactable history logs and keeps the turn going"
 	const { continued } = await step(ctx, agent, undefined, 2);
 	assert.equal(continued, true);
 	assert.match(ctx.infos.join("\n"), /idle for 60 minutes, but there was no compactable history/);
+});
+
+/** A fresh session whose last recorded request used a given provider/model route. */
+const switchingAgent = (id = "switch1", route = { provider: "old", model: "old-model" }, events) => ({
+	session: {
+		id,
+		firstLiveSeq: 0,
+		firstLifecycleSeq: 0,
+		requestHeader: () => ({ config: route }),
+		...(events === undefined ? {} : { snapshotEvents: () => events })
+	}
+});
+
+test("model switch compacts unconditionally, even below both token thresholds", async () => {
+	let calls = 0;
+	const ctx = fakeContext({
+		totalTokens: 0,
+		compactIfNeeded: async () => {
+			calls += 1;
+			return { shadowedSeqs: [1, 2], shadowedTokenCount: 42 };
+		}
+	});
+	apply(ctx, { thresholdTokens: 100_000, idleCompactAfterMs: 3_600_000 });
+	const agent = switchingAgent("switch-low", undefined, [{ type: "request/header", seq: 1 }]);
+	const { continued } = await step(ctx, agent, undefined, 1, { provider: "new-provider", model: "new-model" });
+	assert.equal(calls, 1);
+	assert.equal(ctx.compactions[0].trigger, "context-overflow");
+	assert.equal(continued, true);
+	assert.match(ctx.infos.join("\n"), /model switch to new-provider\/new-model, compacted 2 history items/);
+});
+
+test("same route or an effort-only change is not a model switch", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 0, compactIfNeeded: async () => { calls += 1; return null; } });
+	apply(ctx, {});
+	const agent = switchingAgent("switch-same");
+	await step(ctx, agent, undefined, 1, { provider: "old", model: "old-model" });
+	await step(ctx, agent, undefined, 1, { provider: "old", model: "old-model", reasoningEffort: "high" });
+	assert.equal(calls, 0);
+});
+
+test("a switch with no compactable history logs and keeps the turn going", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 0, compactIfNeeded: async () => { calls += 1; return null; } });
+	apply(ctx, {});
+	const agent = switchingAgent("switch-empty");
+	const { continued } = await step(ctx, agent, undefined, 1, { provider: "old", model: "new-model" });
+	assert.equal(calls, 1);
+	assert.equal(continued, true);
+	assert.match(ctx.infos.join("\n"), /model switch to old\/new-model, but there was no compactable history/);
+});
+
+test("compactOnModelSwitch false disables the switch trigger", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 0, compactIfNeeded: async () => { calls += 1; return null; } });
+	apply(ctx, { compactOnModelSwitch: false });
+	await step(ctx, switchingAgent("switch-off"), undefined, 1, { provider: "new", model: "new-model" });
+	assert.equal(calls, 0);
+});
+
+test("a compaction already recorded after the last request is not repeated on switch", async () => {
+	let calls = 0;
+	const ctx = fakeContext({ totalTokens: 0, compactIfNeeded: async () => { calls += 1; return { shadowedSeqs: [1], shadowedTokenCount: 1 }; } });
+	apply(ctx, {});
+	const agent = switchingAgent("switch-compacted", undefined, [
+		{ type: "request/header", seq: 1 },
+		{ type: "compaction/summary", seq: 2 }
+	]);
+	await step(ctx, agent, undefined, 1, { provider: "new", model: "new-model" });
+	assert.equal(calls, 0);
+});
+
+test("switch detection and compaction history helpers read session facts", () => {
+	const session = switchingAgent("helper").session;
+	assert.equal(isModelSwitch(session, { provider: "old", model: "other" }), true);
+	assert.equal(isModelSwitch(session, { provider: "other", model: "old-model" }), true);
+	assert.equal(isModelSwitch(session, { provider: "old", model: "old-model" }), false);
+	assert.equal(isModelSwitch({}, { provider: "old", model: "old-model" }), false);
+	assert.equal(compactedSinceLastRequest(session), false);
+	assert.equal(compactedSinceLastRequest({ snapshotEvents: () => [{ type: "request/header" }, { type: "compaction/summary" }] }), true);
+	assert.equal(compactedSinceLastRequest({ snapshotEvents: () => [{ type: "compaction/summary" }, { type: "request/header" }] }), false);
 });

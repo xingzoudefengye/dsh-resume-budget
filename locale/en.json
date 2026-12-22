@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "Resume input budget for DeepSeek Harness: before a restored session re-sends its whole history, check the projection and compact first when it is over the ceiling."
+    "description": "Compaction triggers for DeepSeek Harness: compact before restoring an over-budget session, after an idle hour, and unconditionally whenever the provider or model changes."
   }
 }
